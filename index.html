@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>视觉检测系统</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Microsoft YaHei', Arial, sans-serif; background: rgba(0,0,0,0.5); display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+        .modal { background: white; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.3); width: 92vw; max-width: 1500px; max-height: 92vh; overflow: hidden; display: flex; flex-direction: column; }
+        .modal-header { padding: 20px 30px; background: linear-gradient(135deg,#667eea,#764ba2); color: white; display: flex; justify-content: space-between; align-items: center; }
+        .modal-header h1 { font-size: 24px; font-weight: 600; }
+        .close-btn { background: none; border: none; color: white; font-size: 28px; cursor: pointer; opacity: .8; }
+
+        .body-wrap { display: grid; grid-template-columns: 220px 1fr; flex: 1; overflow: hidden; }
+        .sidebar { background: #f4f5f7; border-right: 1px solid #e2e2e2; padding: 15px; overflow-y: auto; }
+        .sidebar h3 { font-size: 14px; color: #555; margin-bottom: 12px; }
+        .vlist-item { padding: 10px 12px; background: white; border-radius: 6px; margin-bottom: 8px; cursor: pointer; font-size: 13px; color: #333; border-left: 3px solid #ccc; transition: all .2s; word-break: break-all; }
+        .vlist-item:hover { border-left-color: #667eea; background: #f0f2ff; }
+        .vlist-item.active { border-left-color: #667eea; background: #e8ebff; }
+        .vlist-item .st { font-size: 11px; color: #999; margin-top: 4px; }
+        .vlist-empty { font-size: 12px; color: #aaa; text-align: center; padding: 20px 0; }
+
+        .main { padding: 25px; overflow-y: auto; }
+
+        /* 上传结束后只显示文字处理状态，避免无法准确反映的转码/分析百分比误导用户。 */
+        #progressContainer { display: none; margin: 0 auto 20px; max-width: 460px; }
+        .progress-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+        .progress-label { width: 42px; font-size: 13px; color: #555; text-align: right; }
+        .progress-bar { flex: 1; height: 16px; background: #e6e6e6; border-radius: 8px; overflow: hidden; }
+        .progress-fill { width: 0%; height: 100%; border-radius: 8px; background: linear-gradient(90deg,#667eea,#764ba2); transition: width .2s; }
+        .progress-pct { width: 42px; font-size: 12px; color: #666; }
+        #progressMessage { min-height: 20px; text-align: center; color: #666; font-size: 12px; }
+
+        #uploadSection { text-align: center; padding: 30px 20px; }
+        #videoInput { display: none; }
+        .upload-btn { display: inline-block; padding: 15px 38px; background: #667eea; color: white; border-radius: 8px; cursor: pointer; font-size: 17px; box-shadow: 0 4px 12px rgba(102,126,234,.3); }
+
+        #detectionSection { display: none; }
+        .detection-layout { display: grid; grid-template-columns: 1fr 300px; gap: 18px; height: 520px; }
+        .video-area { position: relative; background: #000; border-radius: 8px; overflow: hidden; }
+        /* 视频铺满整个区域；object-fit:contain 保证画面等比不裁切，bbox 才能像素级对齐 */
+        #videoPlayer { width: 100%; height: 100%; object-fit: contain; display: block; }
+        #overlayCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+
+        .dashboard { background: #f8f9fa; border-radius: 8px; padding: 16px; overflow-y: auto; }
+        .dashboard h2 { font-size: 16px; color: #333; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 2px solid #667eea; }
+        .stat-group { margin-bottom: 12px; padding-top: 10px; border-top: 1px solid #d5d5d5; }
+        .stat-group-title { font-size: 12px; color: #888; margin-bottom: 6px; font-weight: 600; }
+        .stat-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; background: white; border-radius: 6px; margin-bottom: 6px; }
+        .stat-label { font-size: 13px; color: #555; }
+        .stat-value { font-size: 18px; font-weight: bold; color: #667eea; }
+        .stat-value.highlight { color: #e74c3c; }
+        #status { text-align: center; padding: 10px; margin-top: 12px; background: #f0f0f0; border-radius: 6px; font-size: 13px; color: #666; }
+    </style>
+</head>
+<body>
+    <div class="modal">
+        <div class="modal-header">
+            <h1>🎯 视觉检测系统</h1>
+            <button class="close-btn" onclick="window.close()">×</button>
+        </div>
+
+        <div class="body-wrap">
+            <div class="sidebar">
+                <h3>📁 视频列表</h3>
+                <div id="videoList"><div class="vlist-empty">加载中...</div></div>
+            </div>
+
+            <div class="main">
+                <div id="progressContainer">
+                    <div class="progress-row" id="uploadProgressRow">
+                        <span class="progress-label">上传</span>
+                        <div class="progress-bar"><div class="progress-fill" id="uploadFill"></div></div>
+                        <span class="progress-pct" id="uploadPct">0%</span>
+                    </div>
+                    <div id="progressMessage"></div>
+                </div>
+
+                <div id="uploadSection">
+                    <label for="videoInput" class="upload-btn">📹 选择视频文件</label>
+                    <input type="file" id="videoInput">
+                </div>
+
+                <div id="detectionSection">
+                    <div class="detection-layout">
+                        <div class="video-area">
+                            <video id="videoPlayer" controls></video>
+                            <canvas id="overlayCanvas"></canvas>
+                        </div>
+                        <div class="dashboard">
+                            <h2>📊 当前画面</h2>
+                            <div class="stat-item"><span class="stat-label">总人数</span><span class="stat-value highlight" id="currentPersonCount">0</span></div>
+                            <div class="stat-group"><div class="stat-group-title">性别</div>
+                                <div class="stat-item"><span class="stat-label">男性</span><span class="stat-value" id="currentMale">0</span></div>
+                                <div class="stat-item"><span class="stat-label">女性</span><span class="stat-value" id="currentFemale">0</span></div>
+                            </div>
+                            <div class="stat-group"><div class="stat-group-title">年龄</div>
+                                <div class="stat-item"><span class="stat-label">青年</span><span class="stat-value" id="currentAdult">0</span></div>
+                                <div class="stat-item"><span class="stat-label">老年</span><span class="stat-value" id="currentOld">0</span></div>
+                                <div class="stat-item"><span class="stat-label">未成年</span><span class="stat-value" id="currentMinor">0</span></div>
+                            </div>
+                            <div class="stat-group"><div class="stat-group-title">朝向</div>
+                                <div class="stat-item"><span class="stat-label">正面</span><span class="stat-value" id="currentFront">0</span></div>
+                                <div class="stat-item"><span class="stat-label">侧面</span><span class="stat-value" id="currentSide">0</span></div>
+                                <div class="stat-item"><span class="stat-label">背面</span><span class="stat-value" id="currentBack">0</span></div>
+                            </div>
+                            <div class="stat-group"><div class="stat-group-title">双肩包</div>
+                                <div class="stat-item"><span class="stat-label">有背包</span><span class="stat-value" id="currentBackpackYes">0</span></div>
+                                <div class="stat-item"><span class="stat-label">未背包</span><span class="stat-value" id="currentBackpackNo">0</span></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="status">等待视频加载...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const $ = (id) => document.getElementById(id);
+        const progressContainer = $('progressContainer');
+        const uploadProgressRow = $('uploadProgressRow');
+        const uploadFill = $('uploadFill'), uploadPct = $('uploadPct');
+        const progressMessage = $('progressMessage');
+        const uploadSection = $('uploadSection'), detectionSection = $('detectionSection');
+        const videoPlayer = $('videoPlayer'), overlayCanvas = $('overlayCanvas');
+        const ctx = overlayCanvas.getContext('2d'), statusDiv = $('status');
+        const videoList = $('videoList');
+
+        const ALL_RESULTS_LIMIT = 5000;
+        let frameDataCache = [];
+        let coveredEndMs = -1;
+        let playingId = null;
+        let renderLoopStarted = false;
+        let pollGeneration = 0;
+        let detectionVideoId = null;
+        let analyzedEndMs = -1;
+
+        async function fetchWithTimeout(url, timeoutMs = 5000) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                return await fetch(url, {
+                    cache: 'no-store',
+                    signal: controller.signal,
+                    headers: { 'Cache-Control': 'no-cache' }
+                });
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function setBar(fill, pct, v) { fill.style.width = v + '%'; pct.textContent = v + '%'; }
+
+        // ================= 列表 =================
+        async function refreshList() {
+            const list = await (await fetch('/videos')).json();
+            videoList.innerHTML = '';
+            if (!list.length) { videoList.innerHTML = '<div class="vlist-empty">暂无视频</div>'; return; }
+            list.forEach(v => {
+                const div = document.createElement('div');
+                div.className = 'vlist-item' + (v.video_id === playingId ? ' active' : '');
+                const st = v.status === 'ready' ? '✅ 已分析' :
+                    (v.status === 'error' || v.status === 'interrupted' ? '❌ 已中断' : '⏳ 处理中');
+                div.innerHTML = `${v.name}<div class="st">${st}</div>`;
+                div.onclick = () => loadVideo(v.video_id, v.status);
+                videoList.appendChild(div);
+            });
+        }
+
+        // ================= 上传 =================
+        $('videoInput').addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            pollGeneration++;
+            uploadProgressRow.style.display = 'flex';
+            setBar(uploadFill, uploadPct, 0);
+            progressContainer.style.display = 'block';
+            progressMessage.textContent = `正在上传 ${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB）`;
+
+            const formData = new FormData();
+            formData.append('file', file);
+            const xhr = new XMLHttpRequest();
+            xhr.upload.onprogress = (event) => {
+                if (!event.lengthComputable) return;
+                const pct = Math.round(event.loaded / event.total * 100);
+                setBar(uploadFill, uploadPct, pct);
+                const loaded = (event.loaded / 1024 / 1024).toFixed(1);
+                const total = (event.total / 1024 / 1024).toFixed(1);
+                progressMessage.textContent = `正在上传：${loaded} / ${total} MB`;
+            };
+            xhr.upload.onload = () => {
+                setBar(uploadFill, uploadPct, 100);
+                progressMessage.textContent = '上传数据已发送，服务器正在接收并保存文件...';
+            };
+            xhr.onload = () => {
+                if (xhr.status < 200 || xhr.status >= 300) {
+                    progressMessage.textContent = `❌ 上传失败（HTTP ${xhr.status}）`;
+                    return;
+                }
+                setBar(uploadFill, uploadPct, 100);
+                progressMessage.textContent = '上传完成，正在检查并转换视频格式';
+                const { video_id } = JSON.parse(xhr.responseText);
+                refreshList();
+                loadVideo(video_id, 'transcoding');   // 不直接设 src，等转码完成
+            };
+            xhr.onerror = () => { progressMessage.textContent = '❌ 上传失败，请检查网络连接'; };
+            xhr.onabort = () => { progressMessage.textContent = '上传已取消'; };
+            xhr.open('POST', '/upload');
+            xhr.send(formData);
+        });
+
+        // ================= 加载/切换视频 =================
+        function loadVideo(video_id, status) {
+            pollGeneration++;
+            playingId = video_id;
+            frameDataCache = []; coveredEndMs = -1;
+            analyzedEndMs = -1;
+            detectionVideoId = null;
+            videoPlayer.pause();
+            videoPlayer.removeAttribute('src');
+            videoPlayer.load();
+            refreshList();
+            if (status === 'ready') {
+                analyzedEndMs = Number.MAX_SAFE_INTEGER;
+                enterDetection(video_id);
+                progressContainer.style.display = 'block';
+                uploadProgressRow.style.display = 'none';
+                progressMessage.textContent = '正在加载完整分析结果...';
+                loadAllResults(video_id);
+            } else {
+                progressContainer.style.display = 'block';
+                uploadProgressRow.style.display = 'none';
+                progressMessage.textContent = '视频处理中，请稍候...';
+                pollStatus(video_id);
+            }
+        }
+
+        // ================= 轮询：分析完成后再加载视频，避免大视频请求挤占状态连接 =================
+        async function pollStatus(video_id) {
+            const generation = pollGeneration;
+            let consecutiveFailures = 0;
+            while (video_id === playingId && generation === pollGeneration) {
+                try {
+                    const response = await fetchWithTimeout(
+                        `/status/${video_id}?t=${Date.now()}`, 5000
+                    );
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const s = await response.json();
+                    consecutiveFailures = 0;
+                    if (s.status === 'error') {
+                        progressMessage.textContent = `❌ ${s.message || '处理失败'}`;
+                        statusDiv.textContent = `❌ ${s.message || '处理失败'}`;
+                        return;
+                    }
+                    if (s.analyzed_ms !== undefined) {
+                        analyzedEndMs = s.analyzed_ms;
+                    }
+                    if (s.status === 'queued') {
+                        progressMessage.textContent = '视频处理完成，AI 分析正在排队...';
+                        statusDiv.textContent = '⌛ AI 分析正在排队';
+                        videoPlayer.controls = false;
+                    } else if (s.status === 'analyzing') {
+                        progressMessage.textContent = 'AI 正在分析整段视频，请稍候...';
+                        if (videoPlayer.paused) statusDiv.textContent = '⏳ AI 正在分析整段视频';
+                        videoPlayer.controls = false;
+                    }
+                    if (s.status === 'ready') {
+                        analyzedEndMs = Number.MAX_SAFE_INTEGER;
+                        progressMessage.textContent = '分析完成，正在加载完整检测结果...';
+                        enterDetection(video_id);
+                        await loadAllResults(video_id);
+                        refreshList();
+                        return;
+                    }
+                } catch (error) {
+                    consecutiveFailures++;
+                    // AutoDL 代理偶发超时不改变界面状态；保持“处理中”并静默重试。
+                }
+                await new Promise(resolve => setTimeout(resolve, consecutiveFailures ? 500 : 1500));
+            }
+        }
+
+        // ================= 进入检测页 =================
+        function enterDetection(video_id) {
+            if (detectionVideoId === video_id) return;
+            detectionVideoId = video_id;
+            uploadSection.style.display = 'none';
+            detectionSection.style.display = 'block';
+            statusDiv.textContent = '视频加载中...';
+            videoPlayer.controls = false;
+            videoPlayer.src = `/uploads/${video_id}.mp4`;
+            videoPlayer.load();
+        }
+
+        videoPlayer.oncanplay = () => {
+            syncCanvasSize();
+            if (!renderLoopStarted) { startRenderLoop(); renderLoopStarted = true; }
+            if (videoPlayer.paused) statusDiv.textContent = '⏸ 已就绪，点击播放开始';
+        };
+        videoPlayer.addEventListener('playing', () => { statusDiv.textContent = '▶️ 正在播放'; });
+        videoPlayer.addEventListener('waiting', () => { statusDiv.textContent = '⏳ 视频网络缓冲中...'; });
+        videoPlayer.addEventListener('stalled', () => { statusDiv.textContent = '⚠️ 视频数据暂时停止传输，正在重试'; });
+        videoPlayer.addEventListener('pause', () => {
+            if (!videoPlayer.ended && videoPlayer.currentSrc) {
+                statusDiv.textContent = '⏸ 已暂停';
+            }
+        });
+        videoPlayer.addEventListener('ended', () => { statusDiv.textContent = '✅ 播放完毕'; });
+        videoPlayer.addEventListener('error', () => {
+            const code = videoPlayer.error ? videoPlayer.error.code : '未知';
+            statusDiv.textContent = `❌ 视频加载或解码失败（错误 ${code}）`;
+        });
+
+        // ================= 完成后一次性加载整段结果 =================
+        async function loadAllResults(videoId) {
+            if (videoId !== playingId) return false;
+            videoPlayer.controls = false;
+            while (videoId === playingId) {
+                try {
+                    const response = await fetchWithTimeout(
+                        `/result/${videoId}?from_ms=0&limit=${ALL_RESULTS_LIMIT}&t=${Date.now()}`,
+                        30000
+                    );
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const r = await response.json();
+                    if (videoId !== playingId) return false;
+                    const recs = r.records || [];
+                    if (!recs.length) throw new Error('分析结果为空');
+                    frameDataCache = recs;
+                    coveredEndMs = recs[recs.length - 1].timestamp_ms;
+                    analyzedEndMs = coveredEndMs;
+                    progressContainer.style.display = 'none';
+                    videoPlayer.controls = true;
+                    statusDiv.textContent = `✅ 分析结果已加载（${recs.length} 个采样画面），点击播放`;
+                    return true;
+                } catch (error) {
+                    progressMessage.textContent = '结果正在加载，网络较慢时会自动重试...';
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                }
+            }
+            return false;
+        }
+
+        function findRecord(ts) {
+            let low = 0, high = frameDataCache.length - 1, best = null;
+            while (low <= high) {
+                const middle = Math.floor((low + high) / 2);
+                const record = frameDataCache[middle];
+                if (record.timestamp_ms <= ts) {
+                    best = record;
+                    low = middle + 1;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            // 超过最近分析画面太远时不复用旧框，避免检测框与视频人物错位。
+            return best && ts - best.timestamp_ms <= 1000 ? best : null;
+        }
+
+        function formatTime(seconds) {
+            const min = Math.floor(seconds / 60);
+            const sec = Math.floor(seconds % 60);
+            return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+        }
+
+        // ================= Canvas 尺寸同步 =================
+        function syncCanvasSize() {
+            const rect = videoPlayer.getBoundingClientRect();
+            overlayCanvas.width = rect.width;
+            overlayCanvas.height = rect.height;
+        }
+        videoPlayer.addEventListener('loadedmetadata', syncCanvasSize);
+        window.addEventListener('resize', syncCanvasSize);
+
+        // ================= contain 画面矩形（考虑 letterbox 偏移） =================
+        function getDisplayRect() {
+            const cw = overlayCanvas.width, ch = overlayCanvas.height;
+            const vw = videoPlayer.videoWidth || 1, vh = videoPlayer.videoHeight || 1;
+            const scale = Math.min(cw / vw, ch / vh);
+            return { scale, offX: (cw - vw * scale) / 2, offY: (ch - vh * scale) / 2 };
+        }
+
+        // ================= 渲染循环 =================
+        function startRenderLoop() {
+            function render() {
+                if (!videoPlayer.paused && !videoPlayer.ended) {
+                    const ts = Math.round(videoPlayer.currentTime * 1000);
+                    const data = findRecord(ts);
+                    ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+                    if (data) { drawDetections(data.targets); updateDashboard(data.targets); }
+                    else {
+                        clearDashboard();
+                        if (ts > analyzedEndMs + 1000) {
+                            statusDiv.textContent = `⏳ 播放已超过分析位置 ${formatTime(Math.max(0, analyzedEndMs) / 1000)}`;
+                        } else {
+                            statusDiv.textContent = '⏳ 正在获取该片段的分析结果...';
+                        }
+                    }
+                }
+                requestAnimationFrame(render);
+            }
+            render();
+        }
+
+        // ================= 绘制检测框 =================
+        function drawDetections(targets) {
+            const { scale, offX, offY } = getDisplayRect();
+            targets.forEach(target => {
+                const [x1, y1, x2, y2] = target.bbox;
+                const dx = offX + x1 * scale, dy = offY + y1 * scale;
+                const dw = (x2 - x1) * scale, dh = (y2 - y1) * scale;
+                ctx.strokeStyle = target.class === 'person' ? '#00ff00' : '#ff0000';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(dx, dy, dw, dh);
+                let label = `${target.class} ${target.confidence.toFixed(2)}`;
+                if (target.class === 'person' && target.attributes.gender) {
+                    const a = target.attributes;
+                    label += ` | ${a.gender} ${a.age} ${a.direction} ${a.backpack}`;
+                }
+                ctx.font = '12px Arial';
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(dx, dy - 20, ctx.measureText(label).width + 10, 20);
+                ctx.fillStyle = '#fff';
+                ctx.fillText(label, dx + 5, dy - 5);
+            });
+        }
+
+        // ================= 看板 =================
+        function updateDashboard(targets) {
+            let total = 0, male = 0, female = 0, adult = 0, old = 0, minor = 0;
+            let front = 0, side = 0, back = 0, bpYes = 0, bpNo = 0;
+            targets.forEach(t => {
+                if (t.class !== 'person') return;
+                total++; const a = t.attributes;
+                if (a.gender === 'male') male++; else if (a.gender === 'female') female++;
+                if (a.age === 'adult') adult++; else if (a.age === 'old') old++; else if (a.age === 'minor') minor++;
+                if (a.direction === 'front') front++; else if (a.direction === 'side') side++; else if (a.direction === 'back') back++;
+                if (a.backpack === 'yes') bpYes++; else if (a.backpack === 'no') bpNo++;
+            });
+            $('currentPersonCount').textContent = total; $('currentMale').textContent = male; $('currentFemale').textContent = female;
+            $('currentAdult').textContent = adult; $('currentOld').textContent = old; $('currentMinor').textContent = minor;
+            $('currentFront').textContent = front; $('currentSide').textContent = side; $('currentBack').textContent = back;
+            $('currentBackpackYes').textContent = bpYes; $('currentBackpackNo').textContent = bpNo;
+        }
+
+        function clearDashboard() {
+            updateDashboard([]);
+        }
+
+        refreshList();
+    </script>
+</body>
+</html>
