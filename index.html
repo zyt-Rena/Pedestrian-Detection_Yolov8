@@ -148,6 +148,17 @@
         let resultFetching = false;
         let autoPausedForBuffer = false;
         let resumeWhenReady = false;
+        let stalledMessageTimer = null;
+
+        function clearStalledMessage() {
+            if (stalledMessageTimer) {
+                clearTimeout(stalledMessageTimer);
+                stalledMessageTimer = null;
+            }
+            if (!videoPlayer.paused && !videoPlayer.ended) {
+                statusDiv.textContent = '▶️ 正在播放并继续分析';
+            }
+        }
 
         async function fetchWithTimeout(url, timeoutMs = 5000) {
             const controller = new AbortController();
@@ -349,17 +360,27 @@
         }
 
         videoPlayer.oncanplay = () => {
+            clearStalledMessage();
             syncCanvasSize();
             if (!renderLoopStarted) { startRenderLoop(); renderLoopStarted = true; }
             prefetchResults();
             updatePlaybackGate();
         };
         videoPlayer.addEventListener('playing', () => {
+            clearStalledMessage();
             autoPausedForBuffer = false;
             statusDiv.textContent = '▶️ 正在播放并继续分析';
         });
         videoPlayer.addEventListener('waiting', () => { statusDiv.textContent = '⏳ 视频网络缓冲中...'; });
-        videoPlayer.addEventListener('stalled', () => { statusDiv.textContent = '⚠️ 视频数据暂时停止传输，正在重试'; });
+        videoPlayer.addEventListener('stalled', () => {
+            if (stalledMessageTimer) clearTimeout(stalledMessageTimer);
+            stalledMessageTimer = setTimeout(() => {
+                stalledMessageTimer = null;
+                if (videoPlayer.readyState < 3 && !videoPlayer.paused && !videoPlayer.ended) {
+                    statusDiv.textContent = '⚠️ 视频数据暂时停止传输，正在重试';
+                }
+            }, 1200);
+        });
         videoPlayer.addEventListener('pause', () => {
             if (!videoPlayer.ended && videoPlayer.currentSrc && !autoPausedForBuffer) {
                 resumeWhenReady = false;
@@ -371,7 +392,10 @@
             const code = videoPlayer.error ? videoPlayer.error.code : '未知';
             statusDiv.textContent = `❌ 视频加载或解码失败（错误 ${code}）`;
         });
-        videoPlayer.addEventListener('progress', updatePlaybackGate);
+        videoPlayer.addEventListener('progress', () => {
+            clearStalledMessage();
+            updatePlaybackGate();
+        });
         videoPlayer.addEventListener('loadedmetadata', () => {
             syncCanvasSize();
             prefetchResults();
