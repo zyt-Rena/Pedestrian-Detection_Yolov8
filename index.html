@@ -70,7 +70,7 @@
             <div class="main">
                 <div id="progressContainer">
                     <div class="progress-row" id="uploadProgressRow">
-                        <span class="progress-label">上传</span>
+                        <span class="progress-label" id="transferLabel">上传</span>
                         <div class="progress-bar"><div class="progress-fill" id="uploadFill"></div></div>
                         <span class="progress-pct" id="uploadPct">0%</span>
                     </div>
@@ -117,10 +117,13 @@
         </div>
     </div>
 
+    <!-- Chrome/Edge 通过 hls.js 播放；Safari 会优先使用原生 HLS。加载失败时退回 720p MP4。 -->
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
     <script>
         const $ = (id) => document.getElementById(id);
         const progressContainer = $('progressContainer');
         const uploadProgressRow = $('uploadProgressRow');
+        const transferLabel = $('transferLabel');
         const uploadFill = $('uploadFill'), uploadPct = $('uploadPct');
         const progressMessage = $('progressMessage');
         const uploadSection = $('uploadSection'), detectionSection = $('detectionSection');
@@ -128,7 +131,10 @@
         const ctx = overlayCanvas.getContext('2d'), statusDiv = $('status');
         const videoList = $('videoList');
 
-        const ALL_RESULTS_LIMIT = 5000;
+        const RESULT_PREFETCH_MS = 60000;
+        const START_LEAD_MS = 10000;
+        const RESUME_LEAD_MS = 10000;
+        const BUFFER_GUARD_MS = 3000;
         let frameDataCache = [];
         let coveredEndMs = -1;
         let playingId = null;
@@ -136,6 +142,12 @@
         let pollGeneration = 0;
         let detectionVideoId = null;
         let analyzedEndMs = -1;
+        let analysisComplete = false;
+        let hls = null;
+        let mediaAttached = false;
+        let resultFetching = false;
+        let autoPausedForBuffer = false;
+        let resumeWhenReady = false;
 
         async function fetchWithTimeout(url, timeoutMs = 5000) {
             const controller = new AbortController();
@@ -175,6 +187,7 @@
             if (!file) return;
             pollGeneration++;
             uploadProgressRow.style.display = 'flex';
+            transferLabel.textContent = '上传';
             setBar(uploadFill, uploadPct, 0);
             progressContainer.style.display = 'block';
             progressMessage.textContent = `正在上传 ${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB）`;
@@ -217,27 +230,24 @@
             playingId = video_id;
             frameDataCache = []; coveredEndMs = -1;
             analyzedEndMs = -1;
+            analysisComplete = status === 'ready';
             detectionVideoId = null;
+            resultFetching = false;
+            autoPausedForBuffer = false;
+            resumeWhenReady = false;
             videoPlayer.pause();
+            if (hls) { hls.destroy(); hls = null; }
+            mediaAttached = false;
             videoPlayer.removeAttribute('src');
             videoPlayer.load();
             refreshList();
-            if (status === 'ready') {
-                analyzedEndMs = Number.MAX_SAFE_INTEGER;
-                enterDetection(video_id);
-                progressContainer.style.display = 'block';
-                uploadProgressRow.style.display = 'none';
-                progressMessage.textContent = '正在加载完整分析结果...';
-                loadAllResults(video_id);
-            } else {
-                progressContainer.style.display = 'block';
-                uploadProgressRow.style.display = 'none';
-                progressMessage.textContent = '视频处理中，请稍候...';
-                pollStatus(video_id);
-            }
+            progressContainer.style.display = 'block';
+            uploadProgressRow.style.display = 'none';
+            progressMessage.textContent = status === 'ready' ? '正在载入视频和检测结果...' : '正在生成720p预览并分析，请稍候...';
+            pollStatus(video_id);
         }
 
-        // ================= 轮询：分析完成后再加载视频，避免大视频请求挤占状态连接 =================
+        // ================= 双缓冲状态轮询 =================
         async function pollStatus(video_id) {
             const generation = pollGeneration;
             let consecutiveFailures = 0;
@@ -254,31 +264,36 @@
                         statusDiv.textContent = `❌ ${s.message || '处理失败'}`;
                         return;
                     }
-                    if (s.analyzed_ms !== undefined) {
-                        analyzedEndMs = s.analyzed_ms;
-                    }
-                    if (s.status === 'queued') {
-                        progressMessage.textContent = '视频处理完成，AI 分析正在排队...';
-                        statusDiv.textContent = '⌛ AI 分析正在排队';
-                        videoPlayer.controls = false;
-                    } else if (s.status === 'analyzing') {
-                        progressMessage.textContent = 'AI 正在分析整段视频，请稍候...';
-                        if (videoPlayer.paused) statusDiv.textContent = '⏳ AI 正在分析整段视频';
-                        videoPlayer.controls = false;
-                    }
-                    if (s.status === 'ready') {
-                        analyzedEndMs = Number.MAX_SAFE_INTEGER;
-                        progressMessage.textContent = '分析完成，正在加载完整检测结果...';
-                        enterDetection(video_id);
-                        await loadAllResults(video_id);
-                        refreshList();
-                        return;
+                    analyzedEndMs = Math.max(analyzedEndMs, Number(s.analyzed_ms || 0));
+                    analysisComplete = s.status === 'ready';
+
+                    if (s.status === 'transcoding' || s.status === 'packaging') {
+                        progressMessage.textContent = '正在生成720p分片预览...';
+                    } else if (s.status === 'queued') {
+                        progressMessage.textContent = '预览已生成，AI分析正在排队...';
+                    } else if (s.status === 'analyzing' || s.status === 'ready') {
+                        if (!mediaAttached && (s.playback_ready || s.status === 'ready')) {
+                            enterDetection(video_id);
+                            attachStream(s.hls_url, s.video_url);
+                        }
+                        await prefetchResults();
+                        const analyzed = formatTime(analyzedEndMs / 1000);
+                        progressMessage.textContent = analysisComplete
+                            ? 'AI分析已完成，正在保持播放缓冲'
+                            : `边播放边分析：AI已处理到 ${analyzed}`;
+                        updatePlaybackGate();
+                        if (analysisComplete) {
+                            refreshList();
+                            return;
+                        }
                     }
                 } catch (error) {
                     consecutiveFailures++;
-                    // AutoDL 代理偶发超时不改变界面状态；保持“处理中”并静默重试。
+                    if (consecutiveFailures >= 3 && videoPlayer.paused) {
+                        statusDiv.textContent = '网络状态连接较慢，正在自动重试...';
+                    }
                 }
-                await new Promise(resolve => setTimeout(resolve, consecutiveFailures ? 500 : 1500));
+                await new Promise(resolve => setTimeout(resolve, consecutiveFailures ? 800 : 1500));
             }
         }
 
@@ -288,22 +303,66 @@
             detectionVideoId = video_id;
             uploadSection.style.display = 'none';
             detectionSection.style.display = 'block';
-            statusDiv.textContent = '视频加载中...';
+            statusDiv.textContent = '正在准备视频和分析结果...';
             videoPlayer.controls = false;
-            videoPlayer.src = `/uploads/${video_id}.mp4`;
+        }
+
+        function attachStream(hlsUrl, fallbackMp4Url) {
+            if (mediaAttached || !hlsUrl) return;
+            mediaAttached = true;
+            if (videoPlayer.canPlayType('application/vnd.apple.mpegurl')) {
+                videoPlayer.src = hlsUrl;
+                videoPlayer.load();
+                return;
+            }
+            if (window.Hls && Hls.isSupported()) {
+                hls = new Hls({
+                    maxBufferLength: 30,
+                    maxMaxBufferLength: 60,
+                    manifestLoadingMaxRetry: 8,
+                    levelLoadingMaxRetry: 8,
+                    fragLoadingMaxRetry: 8,
+                    fragLoadingRetryDelay: 500,
+                    fragLoadingMaxRetryTimeout: 8000
+                });
+                hls.loadSource(hlsUrl);
+                hls.attachMedia(videoPlayer);
+                hls.on(Hls.Events.ERROR, (_event, data) => {
+                    if (!data.fatal) return;
+                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                        statusDiv.textContent = 'HLS分片连接波动，正在恢复...';
+                        hls.startLoad();
+                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                        hls.recoverMediaError();
+                    } else {
+                        hls.destroy(); hls = null;
+                        videoPlayer.src = fallbackMp4Url;
+                        videoPlayer.load();
+                        statusDiv.textContent = 'HLS不可用，已切换到720p MP4';
+                    }
+                });
+                return;
+            }
+            videoPlayer.src = fallbackMp4Url;
             videoPlayer.load();
+            statusDiv.textContent = '浏览器未加载HLS组件，已使用720p MP4';
         }
 
         videoPlayer.oncanplay = () => {
             syncCanvasSize();
             if (!renderLoopStarted) { startRenderLoop(); renderLoopStarted = true; }
-            if (videoPlayer.paused) statusDiv.textContent = '⏸ 已就绪，点击播放开始';
+            prefetchResults();
+            updatePlaybackGate();
         };
-        videoPlayer.addEventListener('playing', () => { statusDiv.textContent = '▶️ 正在播放'; });
+        videoPlayer.addEventListener('playing', () => {
+            autoPausedForBuffer = false;
+            statusDiv.textContent = '▶️ 正在播放并继续分析';
+        });
         videoPlayer.addEventListener('waiting', () => { statusDiv.textContent = '⏳ 视频网络缓冲中...'; });
         videoPlayer.addEventListener('stalled', () => { statusDiv.textContent = '⚠️ 视频数据暂时停止传输，正在重试'; });
         videoPlayer.addEventListener('pause', () => {
-            if (!videoPlayer.ended && videoPlayer.currentSrc) {
+            if (!videoPlayer.ended && videoPlayer.currentSrc && !autoPausedForBuffer) {
+                resumeWhenReady = false;
                 statusDiv.textContent = '⏸ 已暂停';
             }
         });
@@ -312,35 +371,75 @@
             const code = videoPlayer.error ? videoPlayer.error.code : '未知';
             statusDiv.textContent = `❌ 视频加载或解码失败（错误 ${code}）`;
         });
+        videoPlayer.addEventListener('progress', updatePlaybackGate);
+        videoPlayer.addEventListener('loadedmetadata', () => {
+            syncCanvasSize();
+            prefetchResults();
+        });
+        videoPlayer.addEventListener('timeupdate', () => {
+            prefetchResults();
+            updatePlaybackGate();
+        });
 
-        // ================= 完成后一次性加载整段结果 =================
-        async function loadAllResults(videoId) {
-            if (videoId !== playingId) return false;
-            videoPlayer.controls = false;
-            while (videoId === playingId) {
-                try {
-                    const response = await fetchWithTimeout(
-                        `/result/${videoId}?from_ms=0&limit=${ALL_RESULTS_LIMIT}&t=${Date.now()}`,
-                        30000
-                    );
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                    const r = await response.json();
-                    if (videoId !== playingId) return false;
-                    const recs = r.records || [];
-                    if (!recs.length) throw new Error('分析结果为空');
-                    frameDataCache = recs;
+        // ================= 按时间窗口预取检测结果 =================
+        async function prefetchResults() {
+            if (!playingId || resultFetching) return;
+            const playMs = Math.round(videoPlayer.currentTime * 1000);
+            const desiredEnd = playMs + RESULT_PREFETCH_MS;
+            if (coveredEndMs >= desiredEnd || analyzedEndMs <= coveredEndMs + 100) return;
+            resultFetching = true;
+            const fromMs = Math.max(0, coveredEndMs + 1);
+            const toMs = Math.min(desiredEnd, analyzedEndMs);
+            try {
+                const response = await fetchWithTimeout(
+                    `/result/${playingId}?from_ms=${fromMs}&to_ms=${toMs}&limit=1000&t=${Date.now()}`,
+                    8000
+                );
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const data = await response.json();
+                const recs = data.records || [];
+                if (recs.length) {
+                    frameDataCache.push(...recs);
                     coveredEndMs = recs[recs.length - 1].timestamp_ms;
-                    analyzedEndMs = coveredEndMs;
-                    progressContainer.style.display = 'none';
-                    videoPlayer.controls = true;
-                    statusDiv.textContent = `✅ 分析结果已加载（${recs.length} 个采样画面），点击播放`;
-                    return true;
-                } catch (error) {
-                    progressMessage.textContent = '结果正在加载，网络较慢时会自动重试...';
-                    await new Promise(resolve => setTimeout(resolve, 1500));
+                }
+                analyzedEndMs = Math.max(analyzedEndMs, Number(data.analyzed_ms || 0));
+                analysisComplete = Boolean(data.complete) || analysisComplete;
+            } catch (_error) {
+                // 状态轮询和渲染循环会再次触发预取。
+            } finally {
+                resultFetching = false;
+                updatePlaybackGate();
+            }
+        }
+
+        function getVideoBufferedEndMs() {
+            const current = videoPlayer.currentTime;
+            for (let i = 0; i < videoPlayer.buffered.length; i++) {
+                if (current >= videoPlayer.buffered.start(i) - 0.1 && current <= videoPlayer.buffered.end(i) + 0.1) {
+                    return videoPlayer.buffered.end(i) * 1000;
                 }
             }
-            return false;
+            return current * 1000;
+        }
+
+        function updatePlaybackGate() {
+            if (!mediaAttached) return;
+            const playMs = videoPlayer.currentTime * 1000;
+            const videoLead = getVideoBufferedEndMs() - playMs;
+            const resultLead = coveredEndMs - playMs;
+            const startReady = videoPlayer.readyState >= 3 && videoLead >= START_LEAD_MS && resultLead >= START_LEAD_MS;
+            videoPlayer.controls = startReady || playMs > 0;
+            if (startReady && progressContainer.style.display !== 'none') {
+                progressContainer.style.display = 'none';
+                statusDiv.textContent = '✅ 视频和AI结果缓冲就绪，点击播放';
+            }
+            if (resumeWhenReady && videoLead >= RESUME_LEAD_MS && resultLead >= RESUME_LEAD_MS) {
+                resumeWhenReady = false;
+                autoPausedForBuffer = false;
+                videoPlayer.play().catch(() => {
+                    statusDiv.textContent = '缓冲已恢复，请点击播放继续';
+                });
+            }
         }
 
         function findRecord(ts) {
@@ -387,6 +486,23 @@
             function render() {
                 if (!videoPlayer.paused && !videoPlayer.ended) {
                     const ts = Math.round(videoPlayer.currentTime * 1000);
+                    const videoLead = getVideoBufferedEndMs() - ts;
+                    const resultLead = coveredEndMs - ts;
+                    const durationMs = Number.isFinite(videoPlayer.duration)
+                        ? videoPlayer.duration * 1000 : Number.MAX_SAFE_INTEGER;
+                    const nearEnd = durationMs - ts <= BUFFER_GUARD_MS + 1000;
+                    if (!nearEnd && (videoLead < BUFFER_GUARD_MS || resultLead < BUFFER_GUARD_MS)) {
+                        autoPausedForBuffer = true;
+                        resumeWhenReady = true;
+                        videoPlayer.pause();
+                        statusDiv.textContent = videoLead < BUFFER_GUARD_MS
+                            ? '⏳ 视频分片缓冲不足，正在恢复...'
+                            : '⏳ AI结果缓冲不足，正在等待分析...';
+                        prefetchResults();
+                        requestAnimationFrame(render);
+                        return;
+                    }
+                    prefetchResults();
                     const data = findRecord(ts);
                     ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
                     if (data) { drawDetections(data.targets); updateDashboard(data.targets); }

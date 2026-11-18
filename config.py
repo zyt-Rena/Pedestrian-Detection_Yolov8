@@ -40,8 +40,14 @@ ANALYSIS_FPS = 5
 ATTR_BATCH_SIZE = 32
 # YOLO 一次处理的采样帧数。4090D 上批量处理比逐帧调用开销更低。
 DETECTION_BATCH_SIZE = 8
-# 视频播放至少等待这么多秒的分析结果，避免一开始播放就追上分析边界。
-PLAYBACK_LEAD_SECONDS = 10
+# 720p 网页预览与 HLS 配置
+PREVIEW_HEIGHT = 720
+PREVIEW_FPS = 25
+PREVIEW_BITRATE = "1000k"
+PREVIEW_MAXRATE = "1200k"
+HLS_SEGMENT_SECONDS = 2
+# AI 先积累这么多秒结果再开放播放。
+PLAYBACK_LEAD_SECONDS = 20
 
 # COCO 类别 ID 映射 (0:person, 1:bicycle, 2:car)
 YOLO_CLASSES = [0, 1, 2] 

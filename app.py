@@ -1,7 +1,8 @@
+# 720p HLS两秒分片 + AI预分析20秒 + 前端结果预取30秒 + 播放追上缓冲边界时自动暂停
+
 from fastapi import FastAPI, UploadFile, File, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.gzip import GZipMiddleware
 import cv2
 import torch
 import numpy as np
@@ -12,6 +13,7 @@ import time
 import subprocess
 import threading
 import queue
+import mimetypes
 from collections import deque
 from ultralytics import YOLO
 from torchvision import transforms
@@ -20,12 +22,14 @@ from config import (
     YOLO_MODEL_PATH, ATTR_MODEL_SAVE_PATH, CONF_THRESHOLD,
     YOLO_CLASSES, CLASS_NAMES, IMG_SIZE, NORM_MEAN, NORM_STD,
     ANALYSIS_FPS, ATTR_BATCH_SIZE, DETECTION_BATCH_SIZE,
-    PLAYBACK_LEAD_SECONDS
+    PLAYBACK_LEAD_SECONDS, PREVIEW_HEIGHT, PREVIEW_FPS,
+    PREVIEW_BITRATE, PREVIEW_MAXRATE, HLS_SEGMENT_SECONDS
 )
 
+
 app = FastAPI()
-# 完整分析结果通常为数 MB，压缩后再经过 AutoDL 代理传输更稳定。
-app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+mimetypes.add_type("application/vnd.apple.mpegurl", ".m3u8")
+mimetypes.add_type("video/mp2t", ".ts")
 
 # ================= 模型初始化 =================
 print("加载模型...")
@@ -207,35 +211,27 @@ def run_ffmpeg_with_progress(cmd, video_id, duration):
     return rc
 
 
-# ================= 转码（三层策略） =================
+# ================= 生成 720p 预览 MP4 与 HLS =================
 def transcode_video(video_id, raw_path, video_path):
     try:
-        video_codec = probe_codec(raw_path, "v")
-        audio_codec = probe_codec(raw_path, "a")
         duration = get_duration(raw_path)
-        tail = ["-movflags", "+faststart", "-y", video_path]
-
-        if video_codec == "h264":
-            if audio_codec == "aac":
-                cmd = ["ffmpeg", "-i", raw_path, "-c", "copy"] + tail
-            elif audio_codec == "":
-                cmd = ["ffmpeg", "-i", raw_path, "-c:v", "copy"] + tail
-            else:
-                cmd = ["ffmpeg", "-i", raw_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k"] + tail
-            rc = run_ffmpeg_with_progress(cmd, video_id, duration)
+        gop = max(1, PREVIEW_FPS * HLS_SEGMENT_SECONDS)
+        common = [
+            "-vf", f"scale=-2:{PREVIEW_HEIGHT},fps={PREVIEW_FPS}",
+            "-b:v", PREVIEW_BITRATE, "-maxrate", PREVIEW_MAXRATE,
+            "-bufsize", "2400k", "-g", str(gop), "-keyint_min", str(gop),
+            "-force_key_frames", f"expr:gte(t,n_forced*{HLS_SEGMENT_SECONDS})",
+            "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
+            "-y", video_path
+        ]
+        if check_nvenc():
+            cmd = ["ffmpeg", "-i", raw_path, "-c:v", "h264_nvenc", "-preset", "p4"] + common
         else:
-            enc = ["-c:v", "h264_nvenc", "-preset", "p1"] if check_nvenc() else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
-            if audio_codec == "aac":
-                aud = ["-c:a", "copy"]
-            elif audio_codec == "":
-                aud = ["-an"]
-            else:
-                aud = ["-c:a", "aac", "-b:a", "128k"]
-            cmd = ["ffmpeg", "-i", raw_path] + enc + aud + tail
+            cmd = ["ffmpeg", "-i", raw_path, "-c:v", "libx264", "-preset", "veryfast"] + common
+        rc = run_ffmpeg_with_progress(cmd, video_id, duration)
+        if rc != 0 and check_nvenc():
+            cmd = ["ffmpeg", "-i", raw_path, "-c:v", "libx264", "-preset", "veryfast"] + common
             rc = run_ffmpeg_with_progress(cmd, video_id, duration)
-            if rc != 0 and check_nvenc():
-                cmd = ["ffmpeg", "-i", raw_path, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"] + aud + tail
-                rc = run_ffmpeg_with_progress(cmd, video_id, duration)
 
         if rc != 0:
             if os.path.exists(video_path):
@@ -245,8 +241,32 @@ def transcode_video(video_id, raw_path, video_path):
             save_meta()
             return False
 
+        hls_dir = os.path.join(UPLOAD_DIR, f"{video_id}_hls")
+        os.makedirs(hls_dir, exist_ok=True)
+        playlist_path = os.path.join(hls_dir, "index.m3u8")
+        segment_pattern = os.path.join(hls_dir, "segment_%04d.ts")
+        video_status[video_id].update({"status": "packaging", "transcode_pct": 100})
+        hls_cmd = [
+            "ffmpeg", "-i", video_path, "-map", "0:v:0", "-c", "copy",
+            "-f", "hls", "-hls_time", str(HLS_SEGMENT_SECONDS),
+            "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
+            "-hls_segment_filename", segment_pattern, "-y", playlist_path
+        ]
+        hls_result = subprocess.run(hls_cmd, capture_output=True, text=True, timeout=300)
+        if hls_result.returncode != 0 or not os.path.exists(playlist_path):
+            print("hls error:\n" + hls_result.stderr[-8000:])
+            video_status[video_id] = {"status": "error", "message": "HLS 分片生成失败"}
+            videos_meta.get(video_id, {}).update({"status": "error"})
+            save_meta()
+            return False
+
         if os.path.exists(raw_path):
             os.remove(raw_path)
+        videos_meta.get(video_id, {}).update({
+            "hls_url": f"/uploads/{video_id}_hls/index.m3u8",
+            "video_url": f"/uploads/{video_id}.mp4"
+        })
+        save_meta()
         return True
     except Exception as e:
         print(f"transcode error: {e}")
@@ -396,7 +416,12 @@ def finish_infer_job(video_id, video_path):
         elapsed = time.perf_counter() - started_at
         record_count = len(results_store.get(video_id, []))
         print(f"infer complete [{video_id}]: {record_count} records, {elapsed:.1f}s")
-        video_status[video_id] = {"status": "ready", "transcode_pct": 100, "infer_pct": 100}
+        duration_ms = int(get_duration(video_path) * 1000)
+        video_status[video_id] = {
+            "status": "ready", "transcode_pct": 100, "infer_pct": 100,
+            "analyzed_ms": duration_ms, "duration_ms": duration_ms,
+            "playback_ready": True
+        }
         videos_meta.get(video_id, {}).update({"status": "ready"})
     except Exception as e:
         print(f"infer error [{video_id}]: {e}")
@@ -481,20 +506,33 @@ async def list_videos():
 async def get_status(video_id: str, response: Response):
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
+    media = {
+        "hls_url": f"/uploads/{video_id}_hls/index.m3u8",
+        "video_url": f"/uploads/{video_id}.mp4"
+    }
     if video_id in video_status:
-        return {**video_status[video_id], "server_time": time.time()}
+        return {**video_status[video_id], **media, "server_time": time.time()}
     meta = videos_meta.get(video_id)
     if meta:
         status = meta.get("status", "unknown")
         if status == "interrupted":
             return {"status": "error", "message": "服务曾重启，该分析任务已中断，请重新上传视频"}
+        if status == "ready":
+            ensure_loaded(video_id)
+            recs = results_store.get(video_id, [])
+            analyzed_ms = recs[-1]["timestamp_ms"] if recs else 0
+            return {
+                "status": "ready", "transcode_pct": 100, "infer_pct": 100,
+                "analyzed_ms": analyzed_ms, "duration_ms": analyzed_ms,
+                "playback_ready": True, **media
+            }
         return {"status": status, "transcode_pct": 100 if status == "ready" else 0,
-                "infer_pct": 100 if status == "ready" else 0}
+                "infer_pct": 100 if status == "ready" else 0, **media}
     return {"status": "not_found"}
 
 
 @app.get("/result/{video_id}")
-async def get_result(video_id: str, from_ms: int = 0, limit: int = 50):
+async def get_result(video_id: str, from_ms: int = 0, to_ms: int = 0, limit: int = 500):
     ensure_loaded(video_id)
     recs = results_store.get(video_id, [])
     low, high = 0, len(recs)
@@ -505,9 +543,23 @@ async def get_result(video_id: str, from_ms: int = 0, limit: int = 50):
         else:
             high = middle
     start = low
-    # 5 FPS 的 5 分钟视频约 1500 条记录，允许前端完成后一次取回，
-    # 避免播放过程中频繁经过 AutoDL 代理分页请求而断框。
-    return {"records": recs[start:start + max(1, min(limit, 5000))]}
+    end = min(len(recs), start + max(1, min(limit, 5000)))
+    if to_ms > from_ms:
+        low, high = start, len(recs)
+        while low < high:
+            middle = (low + high) // 2
+            if recs[middle]["timestamp_ms"] <= to_ms:
+                low = middle + 1
+            else:
+                high = middle
+        end = min(end, low)
+    status = video_status.get(video_id, {})
+    analyzed_ms = status.get("analyzed_ms", recs[-1]["timestamp_ms"] if recs else 0)
+    return {
+        "records": recs[start:end],
+        "analyzed_ms": analyzed_ms,
+        "complete": status.get("status") == "ready"
+    }
 
 
 if __name__ == "__main__":
