@@ -1,0 +1,22 @@
+# 数据集
+dataset/
+data/
+images/
+
+upload/
+PA-100K/
+
+# 模型权重
+*.pth
+*.ckpt
+*.h5
+*.pt
+
+# 缓存、日志
+__pycache__/
+*.log
+runs/
+
+# 环境
+venv/
+env/
